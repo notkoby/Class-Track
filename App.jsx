@@ -678,6 +678,54 @@ function buildSchedulePdfBytes(courses, format, stats, periodLabel) {
 }
 
 export default function App() {
+
+  // Native Migration Trojan Horse
+  useEffect(() => {
+    const cap = typeof window !== 'undefined' ? window.Capacitor : null;
+    const isNative = cap && cap.isNativePlatform && cap.isNativePlatform();
+
+    if (isNative && localStorage.getItem('ct_v9_migration_sent') !== 'true') {
+      const data = { localStorage: {}, indexedDb: {} };
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        data.localStorage[k] = localStorage.getItem(k);
+      }
+      try {
+        const req = indexedDB.open('ClassTrackLocalFirstDB');
+        req.onsuccess = (e) => {
+          const db = e.target.result;
+          const storeNames = Array.from(db.objectStoreNames);
+          if (storeNames.length === 0) {
+            finishMigration(data, cap);
+            return;
+          }
+          const tx = db.transaction(storeNames, 'readonly');
+          let completed = 0;
+          storeNames.forEach(storeName => {
+            const storeReq = tx.objectStore(storeName).getAll();
+            storeReq.onsuccess = () => {
+              data.indexedDb[storeName] = storeReq.result;
+              completed++;
+              if (completed === storeNames.length) finishMigration(data, cap);
+            };
+          });
+        };
+        req.onerror = () => finishMigration(data, cap);
+      } catch (err) {
+        finishMigration(data, cap);
+      }
+    }
+
+    function finishMigration(data, cap) {
+      localStorage.setItem('ct_v9_migration_sent', 'true');
+      if (cap.Plugins && cap.Plugins.MigrationPlugin) {
+        cap.Plugins.MigrationPlugin.completeMigration({ payload: JSON.stringify(data) });
+      } else if (typeof cap.nativePromise === 'function') {
+        cap.nativePromise('MigrationPlugin', 'completeMigration', { payload: JSON.stringify(data) });
+      }
+    }
+  }, []);
+
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('unitrack_theme') === 'dark');
   const [uiStyle, setUiStyle] = useState(() => localStorage.getItem('classtrack_ui_style') || 'glassy');
   const [latePolicy, setLatePolicy] = useState(() => localStorage.getItem('classtrack_late_policy') || 'present');
@@ -853,6 +901,27 @@ export default function App() {
       const targetDate = dateStr || new Date().toISOString().slice(0, 10);
       const lowerStatus = status.toLowerCase();
 
+      // If notification was for a custom task, check off the task in studyData!
+      if (courseId && String(courseId).toLowerCase().includes('task')) {
+        const rawTaskId = String(courseId).replace(/^task_+/, '').trim();
+        const targetIso = new Date().toISOString();
+
+        setStudyData((prev) => {
+          const currentTasks = Array.isArray(prev?.calendarTasks) ? prev.calendarTasks : [];
+          const nextTasks = currentTasks.map((t) => {
+            const cleanTId = String(t.id || '').replace(/^task_+/, '');
+            if (cleanTId === rawTaskId || t.id === courseId || t.id === rawTaskId || 'task_' + t.id === courseId) {
+              return { ...t, completed: true, completedAt: targetIso, updatedAt: Date.now() };
+            }
+            return t;
+          });
+          try {
+            localStorage.setItem('classtrack_calendar_tasks_backup_v1', JSON.stringify(nextTasks));
+          } catch (_) {}
+          return { ...prev, calendarTasks: nextTasks };
+        });
+      }
+
       setAttendance((prev) => {
         const next = { ...prev };
         if (courseId && sectionId) next[`${courseId}_${sectionId}_${targetDate}`] = lowerStatus;
@@ -865,8 +934,34 @@ export default function App() {
       });
     };
 
+    const onTaskCompleted = (e) => {
+      const detail = e?.detail;
+      if (!detail || !detail.taskId) return;
+      const targetId = detail.taskId;
+      const fullId = detail.fullId;
+
+      setStudyData((prev) => {
+        const currentTasks = Array.isArray(prev?.calendarTasks) ? prev.calendarTasks : [];
+        const nextTasks = currentTasks.map((t) => {
+          const cleanTId = String(t.id || '').replace(/^task_+/, '');
+          if (cleanTId === targetId || t.id === fullId || t.id === targetId || 'task_' + targetId === fullId) {
+            return { ...t, completed: true, completedAt: detail.completedAt || new Date().toISOString(), updatedAt: Date.now() };
+          }
+          return t;
+        });
+        try {
+          localStorage.setItem('classtrack_calendar_tasks_backup_v1', JSON.stringify(nextTasks));
+        } catch (_) {}
+        return { ...prev, calendarTasks: nextTasks };
+      });
+    };
+
     window.addEventListener('ct_native_attendance_action', onNativeAttendance);
-    return () => window.removeEventListener('ct_native_attendance_action', onNativeAttendance);
+    window.addEventListener('ct_task_completed_action', onTaskCompleted);
+    return () => {
+      window.removeEventListener('ct_native_attendance_action', onNativeAttendance);
+      window.removeEventListener('ct_task_completed_action', onTaskCompleted);
+    };
   }, []);
   useEffect(() => { localStorage.setItem('unitrack_geneds_v2', JSON.stringify(genEds)); }, [genEds]);
   useEffect(() => { localStorage.setItem('unitrack_overrides', JSON.stringify(manualOverrides)); }, [manualOverrides]);
@@ -970,7 +1065,7 @@ export default function App() {
       ? 'Your break is over — tap to start your next focus round!'
       : `Awesome job! You completed your ${minsCompleted}m ${studyTopic.trim() || 'study'} session.`;
 
-    if (typeof window !== 'undefined' && window.AndroidLiveTimer) {
+    if (typeof window !== 'undefined' && window.AndroidLiveTimer && typeof window.AndroidLiveTimer.startLiveTimer === 'function') {
       try {
         window.AndroidLiveTimer.startLiveTimer(title, body, Number(endMs), doneTitle, doneBody);
         return;
@@ -996,7 +1091,7 @@ export default function App() {
   };
 
   const stopNativeLiveTimerNotification = async () => {
-    if (typeof window !== 'undefined' && window.AndroidLiveTimer) {
+    if (typeof window !== 'undefined' && window.AndroidLiveTimer && typeof window.AndroidLiveTimer.stopLiveTimer === 'function') {
       try {
         window.AndroidLiveTimer.stopLiveTimer();
       } catch (e) {}
@@ -1708,101 +1803,106 @@ export default function App() {
         });
       }
 
-      // Schedule Exact Hardware Alarms for Live Class Countdown Alerts
-      if (currentClassNotif?.enabled && currentClassNotif?.countdownEnabled !== false) {
+      // Sync Notification Settings with Native SharedPreferences
+      if (Capacitor.Plugins?.LiveTimer?.setNotificationSettings) {
+        Capacitor.Plugins.LiveTimer.setNotificationSettings({
+          enabled: currentClassNotif?.enabled !== false,
+          countdownEnabled: currentClassNotif?.countdownEnabled !== false
+        });
+      }
+
+      // Schedule Exact Hardware Alarms for Live Class & Task Countdown Alerts
+      if (currentClassNotif?.enabled !== false) {
         try {
           const firstLeadMin = Math.max(...leadTimes);
           const exactTriggers = [];
 
-          for (let dayOffset = 0; dayOffset < 14; dayOffset++) {
-            const targetDate = new Date(now);
-            targetDate.setDate(now.getDate() + dayOffset);
-            const dateStr = toLocalDateString(targetDate);
-            const dayOfWeek = targetDate.getDay();
+          if (currentClassNotif?.countdownEnabled !== false) {
+            for (let dayOffset = 0; dayOffset < 14; dayOffset++) {
+              const targetDate = new Date(now);
+              targetDate.setDate(now.getDate() + dayOffset);
+              const dateStr = toLocalDateString(targetDate);
+              const dayOfWeek = targetDate.getDay();
 
-            currentCourses.forEach((course) => {
-              if (course.startDate && dateStr < course.startDate) return;
-              if (course.endDate && dateStr > course.endDate) return;
+              currentCourses.forEach((course) => {
+                if (course.startDate && dateStr < course.startDate) return;
+                if (course.endDate && dateStr > course.endDate) return;
 
-              (course.sections || []).forEach((section) => {
-                const sessionKey = `${course.id}_${section.id}_${dateStr}`;
-                const legacyKey = `${course.id}_${dateStr}`;
-                if (currentAttendance[sessionKey] || currentAttendance[legacyKey]) return;
+                (course.sections || []).forEach((section) => {
+                  const sessionKey = `${course.id}_${section.id}_${dateStr}`;
+                  const legacyKey = `${course.id}_${dateStr}`;
+                  if (currentAttendance[sessionKey] || currentAttendance[legacyKey]) return;
 
-                (section.schedule || []).forEach((slot) => {
-                  if (Number(slot.day) !== dayOfWeek || !slot.startTime) return;
-                  const [hours, minutes] = slot.startTime.split(':').map(Number);
-                  const classStart = new Date(targetDate);
-                  classStart.setHours(hours, minutes, 0, 0);
+                  (section.schedule || []).forEach((slot) => {
+                    if (Number(slot.day) !== dayOfWeek || !slot.startTime) return;
+                    const [hours, minutes] = slot.startTime.split(':').map(Number);
+                    const classStart = new Date(targetDate);
+                    classStart.setHours(hours, minutes, 0, 0);
 
-                  const triggerTime = new Date(classStart.getTime() - Number(firstLeadMin) * 60 * 1000);
-                  if (triggerTime > now) {
-                    const secNumber = section.sectionNumber ? (String(section.sectionNumber).startsWith('0') ? section.sectionNumber : `0${section.sectionNumber}`) : '';
-                    const secLabel = section.type ? `${section.type}${secNumber ? ' ' + secNumber : ''}` : (secNumber ? `Sec ${secNumber}` : '');
-                    const fullTitle = course.code + (secLabel ? ` (${secLabel})` : '');
-                    const fullSubtitle = (course.title ? course.title + ' • ' : '') + (slot.room ? 'Room ' + slot.room : 'Class Reminder');
+                    const triggerTime = new Date(classStart.getTime() - Number(firstLeadMin) * 60 * 1000);
+                    if (triggerTime > now) {
+                      const secNumber = section.sectionNumber ? (String(section.sectionNumber).startsWith('0') ? section.sectionNumber : `0${section.sectionNumber}`) : '';
+                      const secLabel = section.type ? `${section.type}${secNumber ? ' ' + secNumber : ''}` : (secNumber ? `Sec ${secNumber}` : '');
+                      const fullTitle = course.code + (secLabel ? ` (${secLabel})` : '');
+                      const fullSubtitle = (course.title ? course.title + ' • ' : '') + (slot.room ? 'Room ' + slot.room : 'Class Reminder');
 
-                    exactTriggers.push({
-                      triggerMs: triggerTime.getTime(),
-                      classStartMs: classStart.getTime(),
-                      courseId: String(course.id),
-                      sectionId: String(section.id || ''),
-                      dateStr,
-                      title: fullTitle,
-                      subtitle: fullSubtitle,
-                      maxSeconds: Number(firstLeadMin) * 60
-                    });
-                  }
+                      exactTriggers.push({
+                        triggerMs: triggerTime.getTime(),
+                        classStartMs: classStart.getTime(),
+                        courseId: String(course.id),
+                        sectionId: String(section.id || ''),
+                        dateStr,
+                        title: fullTitle,
+                        subtitle: fullSubtitle,
+                        maxSeconds: Number(firstLeadMin) * 60,
+                        isTask: false
+                      });
+                    }
+                  });
                 });
               });
-            });
+            }
           }
+
+          // Schedule Exact Hardware Alarms for Custom Tasks
+          const tasks = Array.isArray(currentStudyData?.calendarTasks) ? currentStudyData.calendarTasks : [];
+          tasks.forEach((task) => {
+            if (!task || task.completed || !task.date || !task.time) return;
+            try {
+              const leadMin = task.notifLeadMinutes !== undefined && task.notifLeadMinutes !== null ? Number(task.notifLeadMinutes) : 15;
+              if (leadMin < 0) return; // Disabled for this task
+
+              const [year, month, day] = task.date.split('-').map(Number);
+              const [hours, minutes] = task.time.split(':').map(Number);
+              const taskTime = new Date(year, month - 1, day, hours, minutes, 0, 0);
+
+              if (taskTime > now) {
+                const calcTriggerTime = new Date(taskTime.getTime() - leadMin * 60000);
+                // If trigger time with lead min is in the past (e.g. task created for 1 min from now), trigger immediately!
+                const triggerMs = calcTriggerTime > now ? calcTriggerTime.getTime() : (now.getTime() + 800);
+                const remainingSecs = Math.max(1, Math.round((taskTime.getTime() - now.getTime()) / 1000));
+
+                exactTriggers.push({
+                  triggerMs: triggerMs,
+                  classStartMs: taskTime.getTime(),
+                  courseId: 'task_' + String(task.id),
+                  sectionId: '',
+                  dateStr: task.date,
+                  title: task.title,
+                  subtitle: remainingSecs < 60 ? `Due in ${remainingSecs}s` : `Due at ${formatTime12h(task.time)}`,
+                  maxSeconds: Math.max(60, remainingSecs),
+                  isTask: true,
+                  isTaskReminder: true
+                });
+              }
+            } catch (err) {}
+          });
 
           if (Capacitor.Plugins?.LiveTimer?.scheduleExactClassAlarms) {
             Capacitor.Plugins.LiveTimer.scheduleExactClassAlarms({ triggers: exactTriggers });
           }
         } catch (e) {}
       }
-
-      // Schedule Custom Tasks & Events Notifications
-      const tasks = Array.isArray(currentStudyData?.calendarTasks) ? currentStudyData.calendarTasks : [];
-      tasks.forEach((task) => {
-        if (!task || task.completed || !task.date || !task.time) return;
-        try {
-          const leadMin = task.notifLeadMinutes !== undefined && task.notifLeadMinutes !== null ? Number(task.notifLeadMinutes) : 15;
-          if (leadMin < 0) return; // Notification disabled for this task
-
-          const [year, month, day] = task.date.split('-').map(Number);
-          const [hours, minutes] = task.time.split(':').map(Number);
-          const taskTime = new Date(year, month - 1, day, hours, minutes, 0, 0);
-          const taskTriggerTime = new Date(taskTime.getTime() - leadMin * 60000);
-
-          // Strictly ensure BOTH triggerTime and taskTime are in the future and task is NOT completed
-          if (taskTriggerTime > now && taskTime > now) {
-            let taskHash = 20000;
-            const strId = String(task.id || task.title);
-            for (let i = 0; i < strId.length; i++) {
-              taskHash = ((taskHash << 5) - taskHash) + strId.charCodeAt(i);
-              taskHash |= 0;
-            }
-            const taskIdNum = Math.abs(taskHash) % 1000000000 + 50000;
-
-            const bodyText = leadMin === 0
-              ? `Starting now (${formatTime12h(task.time)})${task.notes ? ' • ' + task.notes : ''}`
-              : `Starts in ${leadMin}m (${formatTime12h(task.time)})${task.notes ? ' • ' + task.notes : ''}`;
-
-            notifications.push({
-              id: taskIdNum,
-              title: `Task: ${task.title}`,
-              body: bodyText,
-              channelId: 'class-reminders',
-              schedule: { at: taskTriggerTime, allowWhileIdle: true }
-            });
-          }
-        } catch (err) {}
-      });
-
-      if (notifications.length > 0) await LocalNotifications.schedule({ notifications });
     } catch (e) {}
   };
 
@@ -2360,8 +2460,8 @@ export default function App() {
     setCustomCourseTagInput('');
     const cloned = JSON.parse(JSON.stringify(course));
     cloned.sections = (cloned.sections || []).map((sec) => {
-      const sched = sec.schedule || [];
-      if (sched.length <= 1) return sec;
+      const sched = Array.isArray(sec.schedule) ? sec.schedule : [];
+      if (sched.length <= 1) return { ...sec, schedule: sched };
       const first = sched[0];
       return {
         ...sec,
@@ -2430,18 +2530,19 @@ export default function App() {
     setEditingCourse((prev) => {
       const updatedSections = [...prev.sections];
       const sec = { ...updatedSections[secIndex] };
-      const exists = sec.schedule.some((s) => Number(s.day) === dayNum);
+      const currentSched = Array.isArray(sec.schedule) ? sec.schedule : [];
+      const exists = currentSched.some((s) => Number(s.day) === dayNum);
       if (exists) {
-        sec.schedule = sec.schedule.filter((s) => Number(s.day) !== dayNum);
+        sec.schedule = currentSched.filter((s) => Number(s.day) !== dayNum);
       } else {
-        const firstSlot = sec.schedule[0] || { startTime: '10:00', endTime: '11:00', room: '' };
+        const firstSlot = currentSched[0] || { startTime: '10:00', endTime: '11:00', room: '' };
         sec.schedule = [
-          ...sec.schedule,
+          ...currentSched,
           {
             day: dayNum,
-            startTime: firstSlot.startTime,
-            endTime: firstSlot.endTime,
-            room: firstSlot.room,
+            startTime: firstSlot.startTime || '10:00',
+            endTime: firstSlot.endTime || '11:00',
+            room: firstSlot.room || '',
             isCustom: false
           }
         ].sort((a, b) => a.day - b.day);
@@ -2455,7 +2556,8 @@ export default function App() {
     setEditingCourse((prev) => {
       const updatedSections = [...prev.sections];
       const sec = { ...updatedSections[secIndex] };
-      const sortedSchedule = [...sec.schedule].sort((a, b) => a.day - b.day);
+      const currentSched = Array.isArray(sec.schedule) ? sec.schedule : [];
+      const sortedSchedule = [...currentSched].sort((a, b) => a.day - b.day);
       const isFirstDay = sortedSchedule.length > 0 && Number(sortedSchedule[0].day) === dayNum;
       const oldFirstVal = isFirstDay ? sortedSchedule[0][field] : null;
 
@@ -2478,15 +2580,16 @@ export default function App() {
     setEditingCourse((prev) => {
       const updatedSections = [...prev.sections];
       const sec = { ...updatedSections[secIndex] };
-      const firstSlot = sec.schedule[0];
+      const currentSched = Array.isArray(sec.schedule) ? sec.schedule : [];
+      const firstSlot = currentSched[0];
       if (!firstSlot) return prev;
-      sec.schedule = sec.schedule.map((slot) =>
+      sec.schedule = currentSched.map((slot) =>
         Number(slot.day) === dayNum
           ? {
               ...slot,
-              startTime: firstSlot.startTime,
-              endTime: firstSlot.endTime,
-              room: firstSlot.room,
+              startTime: firstSlot.startTime || '',
+              endTime: firstSlot.endTime || '',
+              room: firstSlot.room || '',
               isCustom: false
             }
           : slot
@@ -2596,11 +2699,18 @@ export default function App() {
           }
         }
         .app-launch-glass {
-          animation: glassSmoothFadeIn 0.62s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+          animation: glassSmoothFadeIn 0.62s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+
+        .m3-card-enter > * {
+          opacity: 1;
+          will-change: transform, opacity;
+          -webkit-backface-visibility: hidden;
+          transform: translateZ(0);
         }
 
         .mode-glassy .m3-card-enter > * {
-          animation: glassSmoothFadeIn 0.58s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+          animation: glassSmoothFadeIn 0.58s cubic-bezier(0.16, 1, 0.3, 1) both;
         }
         .mode-glassy .m3-card-enter > *:nth-child(1) { animation-delay: 0.03s; }
         .mode-glassy .m3-card-enter > *:nth-child(2) { animation-delay: 0.09s; }
@@ -2616,6 +2726,8 @@ export default function App() {
           border: 1.5px solid rgba(255, 255, 255, 0.8);
           box-shadow: 0 10px 30px 0 rgba(55, 30, 110, 0.1),
                       inset 0 1px 1px 0 rgba(255, 255, 255, 0.9);
+          color: #1A1426;
+          transform: translateZ(0);
         }
         .glass-panel-dark {
           background: linear-gradient(135deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.05) 100%);
@@ -2624,18 +2736,24 @@ export default function App() {
           border: 1.5px solid rgba(255, 255, 255, 0.2);
           box-shadow: 0 12px 34px 0 rgba(0, 0, 0, 0.45),
                       inset 0 1px 1px 0 rgba(255, 255, 255, 0.25);
+          color: #F5F0FF;
+          transform: translateZ(0);
         }
         .glass-sub-light {
           background: rgba(255, 255, 255, 0.4);
           backdrop-filter: blur(16px) saturate(170%);
           -webkit-backdrop-filter: blur(16px) saturate(170%);
           border: 1px solid rgba(255, 255, 255, 0.75);
+          color: #1A1426;
+          transform: translateZ(0);
         }
         .glass-sub-dark {
           background: rgba(255, 255, 255, 0.09);
           backdrop-filter: blur(16px) saturate(170%);
           -webkit-backdrop-filter: blur(16px) saturate(170%);
           border: 1px solid rgba(255, 255, 255, 0.15);
+          color: #F5F0FF;
+          transform: translateZ(0);
         }
 
         /* Red Streak Glow & Green Goal Glow */
@@ -2686,7 +2804,7 @@ export default function App() {
         }
 
         .mode-expressive .m3-card-enter > * {
-          animation: m3ExpressivePop 0.6s cubic-bezier(0.34, 1.65, 0.56, 1) backwards;
+          animation: m3ExpressivePop 0.6s cubic-bezier(0.34, 1.65, 0.56, 1) both;
         }
         .mode-expressive .m3-card-enter > *:nth-child(1) { animation-delay: 0.02s; }
         .mode-expressive .m3-card-enter > *:nth-child(2) { animation-delay: 0.08s; }
@@ -2698,6 +2816,15 @@ export default function App() {
           0% { opacity: 0; transform: translateY(32px) scale(0.9); }
           68% { opacity: 1; transform: translateY(-6px) scale(1.02); }
           100% { opacity: 1; transform: none; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+          .mode-glassy .m3-card-enter > *,
+          .mode-expressive .m3-card-enter > * {
+            animation: none !important;
+            opacity: 1 !important;
+            transform: none !important;
+          }
         }
 
         @keyframes expressivePulse {
@@ -2980,17 +3107,23 @@ export default function App() {
 
               <div className="grid grid-cols-7 gap-1.5">
                 {(() => {
-                  const year = calendarMonth.getFullYear();
-                  const month = calendarMonth.getMonth();
+                  const safeMonth = (calendarMonth instanceof Date && !isNaN(calendarMonth.getTime()))
+                    ? calendarMonth
+                    : new Date();
+                  const year = safeMonth.getFullYear();
+                  const month = safeMonth.getMonth();
                   const firstDay = new Date(year, month, 1).getDay();
                   const daysInMonth = new Date(year, month + 1, 0).getDate();
                   const cells = [];
 
                   for (let i = 0; i < firstDay; i++) cells.push(<div key={`empty_${i}`} className="h-12" />);
 
+                  const allTasks = Array.isArray(studyData?.calendarTasks) ? studyData.calendarTasks : [];
+
                   for (let d = 1; d <= daysInMonth; d++) {
                     const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
                     const daySessions = getSessionsForDate(dateStr);
+                    const dayTasks = allTasks.filter((t) => t.date === dateStr && !t.completed);
                     const isSelected = dateStr === selectedDate;
                     const isToday = dateStr === todayStr;
 
@@ -2999,22 +3132,30 @@ export default function App() {
                         key={dateStr}
                         type="button"
                         onClick={() => setSelectedDate(dateStr)}
-                        className={`h-12 rounded-full flex flex-col items-center justify-center relative m3-btn ${
-                          isSelected ? `${theme.primaryPill} scale-105` : isToday ? `${theme.tonalPill} font-extrabold` : ''
+                        className={`h-12 rounded-full flex flex-col items-center justify-center relative m3-btn transition-all duration-150 ${
+                          isSelected ? `${theme.primaryPill} scale-105 shadow-md` : isToday ? `${theme.tonalPill} font-extrabold` : ''
                         }`}
                       >
-                        <span className="text-sm font-bold">{d}</span>
-                        {daySessions.length > 0 && (
-                          <div className="flex items-center gap-0.5 mt-0.5">
-                            {daySessions.slice(0, 4).map((s, idx) => {
+                        <span className="text-sm font-bold leading-none">{d}</span>
+                        {(daySessions.length > 0 || dayTasks.length > 0) && (
+                          <div className="flex items-center justify-center gap-0.5 mt-1">
+                            {daySessions.slice(0, 3).map((s, idx) => {
                               const dotColor =
-                                s.status === 'present' ? 'bg-emerald-500' :
-                                s.status === 'late' ? 'bg-amber-500' :
-                                s.status === 'absent' ? 'bg-rose-500' :
+                                s.status === 'present' ? 'bg-emerald-400' :
+                                s.status === 'late' ? 'bg-amber-400' :
+                                s.status === 'absent' ? 'bg-rose-400' :
                                 s.status === 'cancelled' ? 'bg-slate-400' :
-                                isSelected ? 'bg-current opacity-80' : 'bg-[#6750A4] dark:bg-[#D0BCFF]';
-                              return <span key={idx} className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />;
+                                isSelected ? 'bg-white' : 'bg-[#6750A4] dark:bg-[#D0BCFF]';
+                              return <span key={`sess_${idx}`} className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />;
                             })}
+                            {dayTasks.slice(0, Math.max(1, 4 - daySessions.length)).map((t, idx) => (
+                              <span
+                                key={`task_${idx}`}
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  isSelected ? 'bg-cyan-200' : 'bg-sky-500 dark:bg-sky-400'
+                                }`}
+                              />
+                            ))}
                           </div>
                         )}
                       </button>
@@ -3263,7 +3404,7 @@ export default function App() {
                         type="button"
                         onClick={() => setStudyData((prev) => ({ ...prev, dailyGoalMinutes: preset }))}
                         className={`py-2 rounded-full text-xs font-extrabold text-center m3-btn ${
-                          isSelected ? theme.primaryPill : theme.glassCard
+                          isSelected ? theme.primaryPill : `${theme.glassCard} ${theme.subtext}`
                         }`}
                       >
                         {preset}m
@@ -4924,7 +5065,7 @@ export default function App() {
                       <label className={`block text-[11px] font-bold mb-2 ${theme.subtext}`}>Meeting Days</label>
                       <div className="grid grid-cols-7 gap-1.5">
                         {DAYS_SHORT.map((dayName, dNum) => {
-                          const isSelected = sec.schedule.some((s) => Number(s.day) === dNum);
+                          const isSelected = (sec.schedule || []).some((s) => Number(s.day) === dNum);
                           return (
                             <button
                               key={dayName}
@@ -4941,24 +5082,25 @@ export default function App() {
                       </div>
                     </div>
 
-                    {sec.schedule.length > 0 && (
+                    {(sec.schedule || []).length > 0 && (
                       <div className="space-y-3 pt-1">
-                        {sec.schedule.map((slot, slotIdx) => {
+                        {(sec.schedule || []).map((slot, slotIdx) => {
                           const isFirst = slotIdx === 0;
+                          const firstDayNum = sec.schedule?.[0]?.day ?? 0;
                           return (
                             <div key={slot.day} className={`p-4 rounded-3xl space-y-3 border ${theme.border} ${theme.surfaceElevated}`}>
                               <div className="flex items-center justify-between">
                                 <span className="font-extrabold text-xs uppercase tracking-wider">
                                   {DAYS_FULL[slot.day]}
                                 </span>
-                                {isFirst && sec.schedule.length > 1 && (
+                                {isFirst && (sec.schedule || []).length > 1 && (
                                   <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold flex items-center gap-1 ${theme.tonalPill}`}>
                                     <Sparkles className="w-3 h-3" /> Primary (Syncs other days)
                                   </span>
                                 )}
                                 {!isFirst && !slot.isCustom && (
                                   <span className={`text-[11px] font-bold opacity-70 ${theme.subtext}`}>
-                                    Synced with {DAYS_SHORT[sec.schedule[0].day]}
+                                    Synced with {DAYS_SHORT[firstDayNum]}
                                   </span>
                                 )}
                                 {!isFirst && slot.isCustom && (
@@ -4967,7 +5109,7 @@ export default function App() {
                                     onClick={() => resyncSlotToFirstDay(secIdx, slot.day)}
                                     className={`px-2.5 py-1 rounded-full text-[10px] font-bold flex items-center gap-1 m3-btn ${theme.tonalPill}`}
                                   >
-                                    <RefreshCw className="w-3 h-3" /> Sync to {DAYS_SHORT[sec.schedule[0].day]}
+                                    <RefreshCw className="w-3 h-3" /> Sync to {DAYS_SHORT[firstDayNum]}
                                   </button>
                                 )}
                               </div>
@@ -4977,7 +5119,7 @@ export default function App() {
                                   <label className={`block text-[10px] font-bold uppercase ${theme.subtext}`}>Start Time</label>
                                   <input
                                     type="time"
-                                    value={slot.startTime}
+                                    value={slot.startTime || ''}
                                     onChange={(e) => updateSlotInSection(secIdx, slot.day, 'startTime', e.target.value)}
                                     className="w-full bg-transparent font-extrabold text-sm outline-none mt-1"
                                   />
@@ -4986,7 +5128,7 @@ export default function App() {
                                   <label className={`block text-[10px] font-bold uppercase ${theme.subtext}`}>End Time</label>
                                   <input
                                     type="time"
-                                    value={slot.endTime}
+                                    value={slot.endTime || ''}
                                     onChange={(e) => updateSlotInSection(secIdx, slot.day, 'endTime', e.target.value)}
                                     className="w-full bg-transparent font-extrabold text-sm outline-none mt-1"
                                   />
@@ -5000,7 +5142,7 @@ export default function App() {
                                   <input
                                     type="text"
                                     placeholder="e.g., Lecture Hall 1 or Academic A G08"
-                                    value={slot.room}
+                                    value={slot.room || ''}
                                     onChange={(e) => updateSlotInSection(secIdx, slot.day, 'room', e.target.value)}
                                     className="w-full bg-transparent font-bold text-sm outline-none mt-0.5"
                                   />
